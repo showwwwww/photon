@@ -1,8 +1,9 @@
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::domain::{Confidence, ExplorationContext, Operation, UncertaintyImpact};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelExpansion {
     pub hypothesis_summary: String,
     pub hypothesis_rationale: String,
@@ -14,10 +15,18 @@ pub struct ModelExpansion {
     pub uncertainties: Vec<ModelUncertainty>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelUncertainty {
     pub description: String,
     pub impact: UncertaintyImpact,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ModelExpansionResponse {
+    One(ModelExpansion),
+    Many(Vec<ModelExpansion>),
+    Wrapped { expansions: Vec<ModelExpansion> },
 }
 
 pub trait WaveExplorer {
@@ -109,6 +118,15 @@ pub struct DeepSeekModelAdapter {
 }
 
 impl DeepSeekModelAdapter {
+    pub fn offline_mock() -> Self {
+        Self {
+            api_key: None,
+            endpoint: "https://api.deepseek.com/chat/completions".to_owned(),
+            model: "deepseek-reasoner".to_owned(),
+            fallback: MockModelAdapter,
+        }
+    }
+
     pub fn from_env() -> Self {
         Self {
             api_key: std::env::var("DEEPSEEK_API_KEY")
@@ -124,6 +142,30 @@ impl DeepSeekModelAdapter {
 
     pub fn is_configured(&self) -> bool {
         self.api_key.is_some()
+    }
+
+    pub fn parse_expansion_response(output: &str) -> Result<Vec<ModelExpansion>> {
+        let json = extract_json(output);
+        let parsed = serde_json::from_str::<ModelExpansionResponse>(json).with_context(|| {
+            format!(
+                "DeepSeek Wave expansion output was not valid Photon JSON schema: {}",
+                output.chars().take(240).collect::<String>()
+            )
+        })?;
+
+        let expansions = match parsed {
+            ModelExpansionResponse::One(expansion) => vec![expansion],
+            ModelExpansionResponse::Many(expansions)
+            | ModelExpansionResponse::Wrapped { expansions } => expansions,
+        };
+
+        if expansions.is_empty() {
+            return Err(anyhow!(
+                "DeepSeek Wave expansion output contained no candidate expansions"
+            ));
+        }
+
+        Ok(expansions)
     }
 
     pub fn complete(&self, prompt: &str) -> Result<String> {
@@ -150,7 +192,7 @@ impl DeepSeekModelAdapter {
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are the Wave exploration layer. Return concise implementation hypotheses."
+                    "content": "You are Photon's Wave exploration layer. Return only JSON matching the requested schema. Do not include prose or Markdown."
                 },
                 {
                     "role": "user",
@@ -210,31 +252,66 @@ impl WaveExplorer for DeepSeekModelAdapter {
             return self.fallback.generate_hypotheses(input, context);
         }
 
-        let prompt = format!(
-            "Task: {}\nContext notes: {:?}\nGenerate one concise implementation hypothesis.",
-            input, context.notes
-        );
+        let prompt = deepseek_wave_prompt(input, context);
         let completion = self.complete(&prompt)?;
-
-        Ok(vec![ModelExpansion {
-            hypothesis_summary: "DeepSeek exploration response".to_owned(),
-            hypothesis_rationale: completion,
-            confidence: Confidence::Medium,
-            plan_title: "Record DeepSeek exploration as evidence".to_owned(),
-            operations: vec![Operation::RecordEvidence {
-                label: "deepseek_exploration".to_owned(),
-                content: input.to_owned(),
-            }],
-            expected_evidence: vec!["The model response is recorded as Wave evidence.".to_owned()],
-            risks: vec![
-                "Live model output is exploratory and still requires Particle verification."
-                    .to_owned(),
-            ],
-            uncertainties: vec![ModelUncertainty {
-                description: "DeepSeek output is not parsed into executable file edits yet."
-                    .to_owned(),
-                impact: UncertaintyImpact::Medium,
-            }],
-        }])
+        Self::parse_expansion_response(&completion)
     }
+}
+
+fn deepseek_wave_prompt(input: &str, context: &ExplorationContext) -> String {
+    format!(
+        r#"Task:
+{input}
+
+Context notes:
+{notes:#?}
+
+Return JSON for one or more Photon Wave candidate expansions. Return either a single object, an array of objects, or {{"expansions":[...]}}.
+
+Each expansion must match this schema:
+{{
+  "hypothesis_summary": "short summary",
+  "hypothesis_rationale": "why this candidate is plausible",
+  "confidence": "Low" | "Medium" | "High",
+  "plan_title": "short plan title",
+  "operations": [
+    {{"kind":"RecordEvidence","data":{{"label":"task_intent","content":"..."}}}},
+    {{"kind":"ReadFile","data":{{"path":"README.md"}}}},
+    {{"kind":"GitDiff"}},
+    {{"kind":"RunCommand","data":{{"program":"cargo","args":["test"]}}}},
+    {{"kind":"ApplyPatch","data":{{"patch":"unified diff text"}}}}
+  ],
+  "expected_evidence": ["evidence Photon should capture"],
+  "risks": ["risk or limitation"],
+  "uncertainties": [
+    {{"description":"unknown to resolve","impact":"Low" | "Medium" | "High"}}
+  ]
+}}
+
+Safety rules:
+- The model only proposes Wave candidates.
+- Do not claim files were changed.
+- Prefer RecordEvidence, ReadFile, GitDiff, and verification commands unless a patch is necessary.
+- Runtime policy will decide whether any Particle operation may execute.
+- Return only JSON.
+"#,
+        notes = context.notes
+    )
+}
+
+fn extract_json(output: &str) -> &str {
+    let trimmed = output.trim();
+    if let Some(start) = trimmed.find("```json") {
+        let after_fence = &trimmed[start + "```json".len()..];
+        if let Some(end) = after_fence.find("```") {
+            return after_fence[..end].trim();
+        }
+    }
+    if let Some(start) = trimmed.find("```") {
+        let after_fence = &trimmed[start + "```".len()..];
+        if let Some(end) = after_fence.find("```") {
+            return after_fence[..end].trim();
+        }
+    }
+    trimmed
 }

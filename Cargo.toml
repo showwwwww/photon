@@ -3,7 +3,7 @@ name = "photon"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "A dual-state coding-agent CLI skeleton with Wave exploration and Particle runtime execution."
+description = "A dual-state CLI/runtime MVP for Wave exploration and safe Particle execution."
 
 [lib]
 name = "photon"

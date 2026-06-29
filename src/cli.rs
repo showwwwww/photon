@@ -5,9 +5,11 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
+use crate::config::{RuntimePolicyConfig, DEFAULT_CONFIG_PATH};
 use crate::domain::{
-    Commitment, ExecutionResult, ExplorationContext, LedgerTransitionKind, ParticleLedger,
-    ReopenReason, RuntimeConstraint, VerificationPolicy, VerificationStatus, WaveState,
+    Commitment, ExecutionResult, ExplorationContext, LedgerTransition, LedgerTransitionKind,
+    Operation, ParticleLedger, ReopenReason, RuntimeConstraint, VerificationPolicy,
+    VerificationStatus, WaveState,
 };
 use crate::lifecycle;
 use crate::model::DeepSeekModelAdapter;
@@ -15,7 +17,7 @@ use crate::runtime::ParticleRuntime;
 
 #[derive(Debug, Parser)]
 #[command(name = "photon")]
-#[command(about = "A dual-state coding-agent CLI: Wave exploration and Particle execution.")]
+#[command(about = "A dual-state CLI/runtime MVP: Wave exploration and safe Particle execution.")]
 pub struct Cli {
     #[arg(
         long,
@@ -46,7 +48,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: LedgerCommands,
     },
-    #[command(about = "Run a minimal end-to-end Wave/Particle demo")]
+    #[command(about = "Manage local Particle runtime policy config")]
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommands,
+    },
+    #[command(about = "Run a safe end-to-end Wave/Particle demo")]
     Run {
         #[arg(help = "Task description to expand and execute through the safe demo runtime")]
         task: String,
@@ -76,6 +83,8 @@ pub enum WaveCommands {
         #[arg(long, help = "Write the commitment proposal JSON to this path")]
         output: Option<PathBuf>,
     },
+    #[command(about = "Inspect the latest Wave State and candidate plans")]
+    Inspect,
 }
 
 #[derive(Debug, Subcommand)]
@@ -95,14 +104,32 @@ pub enum ParticleCommands {
         #[arg(help = "Commitment UUID to verify")]
         commitment_id: Uuid,
     },
+    #[command(about = "Apply or dry-run validate a unified diff patch through the safe runtime")]
+    ApplyPatch {
+        #[arg(help = "Unified diff patch file to validate or apply")]
+        patch_file: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum LedgerCommands {
     #[command(about = "Show a concise ledger summary")]
-    Show,
+    Show {
+        #[arg(long, help = "Include recent transitions and evidence summaries")]
+        verbose: bool,
+    },
+    #[command(about = "List ledger transitions in order")]
+    Transitions,
     #[command(about = "Print the full ledger JSON")]
     Export,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommands {
+    #[command(about = "Write a safe default .photon/config.json")]
+    Init,
+    #[command(about = "Show the effective local runtime policy config")]
+    Show,
 }
 
 pub fn run() -> Result<()> {
@@ -115,6 +142,7 @@ pub fn run_cli(cli: Cli) -> Result<()> {
         Commands::Wave { command } => run_wave(command, &cli.ledger),
         Commands::Particle { command } => run_particle(command, &cli.ledger),
         Commands::Ledger { command } => run_ledger(command, &cli.ledger),
+        Commands::Config { command } => run_config(command),
         Commands::Run { task, json } => run_demo(task, json, &cli.ledger),
     }
 }
@@ -141,7 +169,7 @@ fn run_wave(command: WaveCommands, ledger_path: &Path) -> Result<()> {
                 write_json(&output, &wave_state)?;
                 println!("wave state written to {}", output.display());
             } else {
-                print_json(&wave_state)?;
+                print_wave_state(&wave_state);
             }
             Ok(())
         }
@@ -170,8 +198,14 @@ fn run_wave(command: WaveCommands, ledger_path: &Path) -> Result<()> {
                 write_json(&output, &commitment)?;
                 println!("commitment proposal written to {}", output.display());
             } else {
-                print_json(&commitment)?;
+                print_commitment_proposal(&commitment);
             }
+            Ok(())
+        }
+        WaveCommands::Inspect => {
+            let ledger = ParticleLedger::load_from_path(ledger_path)?;
+            let wave_state = latest_wave_state(&ledger)?;
+            print_wave_state(&wave_state);
             Ok(())
         }
     }
@@ -195,7 +229,7 @@ fn run_particle(command: ParticleCommands, ledger_path: &Path) -> Result<()> {
         ParticleCommands::Execute { commitment_id } => {
             let mut ledger = ParticleLedger::load_from_path(ledger_path)?;
             let commitment = committed_from_ledger(&ledger, commitment_id)?;
-            let runtime = ParticleRuntime::new(std::env::current_dir()?);
+            let runtime = runtime_from_local_config()?;
             let execution_result = lifecycle::execute(&commitment, &runtime);
             lifecycle::record_execution(&execution_result, &mut ledger)?;
             ledger.save_to_path(ledger_path)?;
@@ -221,13 +255,28 @@ fn run_particle(command: ParticleCommands, ledger_path: &Path) -> Result<()> {
             ledger.save_to_path(ledger_path)?;
             print_json(&verification)
         }
+        ParticleCommands::ApplyPatch { patch_file } => {
+            let patch = fs::read_to_string(&patch_file)
+                .with_context(|| format!("read patch file {}", patch_file.display()))?;
+            let runtime = runtime_from_local_config()?;
+            let outcome = runtime.execute_operation(Operation::ApplyPatch { patch });
+            let execution_result = ExecutionResult {
+                commitment_id: Uuid::new_v4(),
+                outcomes: vec![outcome],
+                completed_at: chrono::Utc::now(),
+            };
+            let mut ledger = ParticleLedger::load_or_new(ledger_path)?;
+            lifecycle::record_execution(&execution_result, &mut ledger)?;
+            ledger.save_to_path(ledger_path)?;
+            print_json(&execution_result)
+        }
     }
 }
 
 fn run_ledger(command: LedgerCommands, ledger_path: &Path) -> Result<()> {
     let ledger = ParticleLedger::load_from_path(ledger_path)?;
     match command {
-        LedgerCommands::Show => {
+        LedgerCommands::Show { verbose } => {
             let summary = ledger.summarize_current_state();
             println!("ledger: {}", summary.ledger_id);
             println!("transitions: {}", summary.transition_count);
@@ -246,9 +295,48 @@ fn run_ledger(command: LedgerCommands, ledger_path: &Path) -> Result<()> {
                     .map(|status| format!("{:?}", status))
                     .unwrap_or_else(|| "none".to_owned())
             );
+            if verbose {
+                println!();
+                println!("recent transitions:");
+                for transition in ledger.transitions.iter().rev().take(8).rev() {
+                    print_transition_line(transition);
+                    if !transition.evidence.is_empty() {
+                        println!("  evidence:");
+                        for evidence in &transition.evidence {
+                            println!("    - {} ({:?})", evidence.summary, evidence.source);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        LedgerCommands::Transitions => {
+            for transition in &ledger.transitions {
+                print_transition_line(transition);
+            }
             Ok(())
         }
         LedgerCommands::Export => print_json(&ledger),
+    }
+}
+
+fn run_config(command: ConfigCommands) -> Result<()> {
+    let config_path = Path::new(DEFAULT_CONFIG_PATH);
+    match command {
+        ConfigCommands::Init => {
+            if config_path.exists() {
+                println!("runtime config already exists at {}", config_path.display());
+                return Ok(());
+            }
+
+            let config = RuntimePolicyConfig::write_default(config_path)?;
+            println!("runtime config written to {}", config_path.display());
+            print_json(&config)
+        }
+        ConfigCommands::Show => {
+            let config = RuntimePolicyConfig::load_or_default(config_path)?;
+            print_json(&config)
+        }
     }
 }
 
@@ -264,20 +352,43 @@ fn run_demo(task: String, json: bool, ledger_path: &Path) -> Result<()> {
     )]);
     let mut ledger = ParticleLedger::load_or_new(ledger_path)?;
 
+    if !json {
+        println!("Photon run");
+        println!("stage: Expand");
+    }
     let wave_state = lifecycle::expand(task, context, &explorer)?;
     lifecycle::record_expansion(&wave_state, &mut ledger)?;
 
+    if !json {
+        println!(
+            "  wave: {} candidate plan(s)",
+            wave_state.candidate_plans.len()
+        );
+        println!("stage: Collapse");
+    }
     let constraints = safe_constraints();
     let decision = lifecycle::collapse(&wave_state, &constraints, None)?;
     lifecycle::record_collapse(&decision, &mut ledger)?;
 
+    if !json {
+        println!("  selected candidate: {}", decision.selected_candidate_id);
+        println!("stage: Commit");
+    }
     let commitment = lifecycle::commitment_from_decision(&wave_state, decision, constraints)?;
     lifecycle::commit(&commitment, &mut ledger)?;
 
-    let runtime = ParticleRuntime::new(std::env::current_dir()?);
+    if !json {
+        println!("  commitment: {}", commitment.id);
+        println!("stage: Execute");
+    }
+    let runtime = runtime_from_local_config()?;
     let execution_result = lifecycle::execute(&commitment, &runtime);
     lifecycle::record_execution(&execution_result, &mut ledger)?;
 
+    if !json {
+        println!("  operations: {}", execution_result.outcomes.len());
+        println!("stage: Verify");
+    }
     let verification = lifecycle::verify(&execution_result, &VerificationPolicy::default());
     lifecycle::record_verification(&verification, &mut ledger)?;
 
@@ -290,6 +401,10 @@ fn run_demo(task: String, json: bool, ledger_path: &Path) -> Result<()> {
         lifecycle::record_reopen(&reopened, &reason, &mut ledger)?;
     }
 
+    if !json {
+        println!("  verification: {:?}", verification.status);
+        println!("stage: Finalize");
+    }
     let final_summary = lifecycle::finalize(&ledger);
     lifecycle::record_finalize(&final_summary, &mut ledger)?;
     ledger.save_to_path(ledger_path)?;
@@ -298,12 +413,17 @@ fn run_demo(task: String, json: bool, ledger_path: &Path) -> Result<()> {
         print_json(&final_summary)?;
     } else {
         println!("Photon run completed");
-        println!("commitment: {}", commitment.id);
         println!("verification: {:?}", verification.status);
         println!("ledger: {}", ledger_path.display());
         println!("message: {}", final_summary.message);
     }
     Ok(())
+}
+
+fn runtime_from_local_config() -> Result<ParticleRuntime> {
+    let config = RuntimePolicyConfig::load_or_default(DEFAULT_CONFIG_PATH)?;
+    let runtime_config = config.to_runtime_config(std::env::current_dir()?)?;
+    Ok(ParticleRuntime::with_config(runtime_config))
 }
 
 fn safe_constraints() -> Vec<RuntimeConstraint> {
@@ -386,4 +506,72 @@ fn write_json<T: serde::Serialize>(path: impl AsRef<Path>, value: &T) -> Result<
 fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+fn print_wave_state(wave_state: &WaveState) {
+    println!("Wave State: {}", wave_state.id);
+    println!("input: {}", wave_state.input);
+    println!("hypotheses: {}", wave_state.hypotheses.len());
+    println!("candidate plans:");
+
+    for (index, plan) in wave_state.candidate_plans.iter().enumerate() {
+        println!("{}. {} ({})", index + 1, plan.title, plan.id);
+        println!("   operations:");
+        for operation in &plan.operations {
+            println!("   - {}", describe_operation(operation));
+        }
+        println!("   expected evidence:");
+        for evidence in &plan.expected_evidence {
+            println!("   - {}", evidence);
+        }
+        println!("   risks:");
+        if plan.risks.is_empty() {
+            println!("   - none recorded");
+        } else {
+            for risk in &plan.risks {
+                println!("   - {}", risk);
+            }
+        }
+    }
+}
+
+fn print_commitment_proposal(commitment: &Commitment) {
+    println!("Commitment Proposal: {}", commitment.id);
+    println!("candidate: {}", commitment.candidate_plan.id);
+    println!("title: {}", commitment.candidate_plan.title);
+    println!("status: {:?}", commitment.status);
+    println!("operations:");
+    for operation in &commitment.candidate_plan.operations {
+        println!("- {}", describe_operation(operation));
+    }
+    println!("expected evidence:");
+    for evidence in &commitment.candidate_plan.expected_evidence {
+        println!("- {}", evidence);
+    }
+}
+
+fn print_transition_line(transition: &LedgerTransition) {
+    println!(
+        "{} {:?} {}",
+        transition.timestamp.to_rfc3339(),
+        transition.kind,
+        transition.summary
+    );
+}
+
+fn describe_operation(operation: &Operation) -> String {
+    match operation {
+        Operation::ReadFile { path } => format!("ReadFile {}", path),
+        Operation::WriteFile { path, contents } => {
+            format!("WriteFile {} ({} bytes)", path, contents.len())
+        }
+        Operation::ApplyPatch { patch } => format!("ApplyPatch ({} bytes)", patch.len()),
+        Operation::RunCommand { program, args } => {
+            format!("RunCommand {} {}", program, args.join(" "))
+        }
+        Operation::GitDiff => "GitDiff".to_owned(),
+        Operation::RecordEvidence { label, content } => {
+            format!("RecordEvidence {} ({} bytes)", label, content.len())
+        }
+    }
 }

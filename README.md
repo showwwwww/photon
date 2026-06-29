@@ -1,8 +1,8 @@
 # Photon
 
-**A dual-state coding agent for exploratory reasoning and verifiable execution.**
+**A dual-state agent-runtime experiment for exploratory reasoning and verifiable execution.**
 
-Photon is an open-source coding agent and CLI architecture built around a simple premise: the LLM should not be the operating system. It should be the exploration engine.
+Photon is an open-source CLI/runtime architecture built around a simple premise: the LLM should not be the operating system. It should be the exploration engine.
 
 Most coding agents center the product around a single model loop: think, call a tool, observe, continue. Photon explores a different center of gravity. It treats intelligence as two complementary states:
 
@@ -11,7 +11,7 @@ Most coding agents center the product around a single model loop: think, call a 
 
 The goal is not to hide software engineering behind a chat box. The goal is to build an agent runtime where neural reasoning and structured execution cooperate without pretending to be the same thing.
 
-> Project status: Photon now has a first Rust CLI/runtime skeleton. The implementation is intentionally small: typed Wave/Particle state, a Particle ledger, a safe runtime boundary, a mock Wave model adapter, and an optional DeepSeek adapter skeleton. The broader product direction below remains a roadmap, not a claim of full autonomous coding-agent capability.
+> Project status: Photon is an MVP release candidate. The implementation is intentionally small: typed Wave/Particle state, a Particle ledger, local runtime policy, safe patch handling, human-readable lifecycle inspection, a deterministic mock Wave adapter, and optional typed DeepSeek expansion behind a feature-gated live HTTP path. The broader product direction below remains a roadmap, not a claim of full autonomous coding-agent capability.
 
 ## Why Another Coding Agent?
 
@@ -114,7 +114,7 @@ The agent commits to a specific state transition before execution. This does not
 
 ### 4. Execute
 
-Execution belongs to the Particle layer. The runtime applies patches, runs commands, invokes tools, queries language servers, evaluates constraints, and interacts with workflow engines.
+Execution belongs to the Particle layer. In the MVP, the runtime handles safe file reads, dry-run writes, allowlisted shell commands, git diff capture, and unified diff patch validation/application under policy. Language-server, workflow-engine, and richer tool integrations are planned.
 
 The model can guide execution, but execution should not be an unstructured continuation of prose.
 
@@ -155,12 +155,18 @@ The first implementation exposes the lifecycle directly:
 
 ```text
 photon wave expand <task>
-photon wave collapse <candidate-id> --wave-file wave.json
+photon wave inspect
+photon wave collapse [candidate-id] [--wave-file wave.json]
 photon particle commit <commitment-file-or-id>
 photon particle execute <commitment-id>
 photon particle verify <commitment-id>
+photon particle apply-patch <patch-file>
 photon ledger show
+photon ledger show --verbose
+photon ledger transitions
 photon ledger export
+photon config init
+photon config show
 photon run <task>
 ```
 
@@ -171,7 +177,7 @@ photon run "record a first auditable task"
 photon ledger show
 ```
 
-The default ledger path is `.photon/ledger.json`. Use `--ledger <path>` to point commands at another ledger. The runtime is conservative by default: writes are dry-run simulated, shell commands are denied unless allowlisted in code, and tests/command output/file snapshots are treated as evidence rather than model memory.
+The default ledger path is `.photon/ledger.json`. Use `--ledger <path>` to point commands at another ledger. The runtime is conservative by default: writes are dry-run simulated, shell commands are denied unless allowlisted in `.photon/config.json`, patch application validates first, and tests/command output/file snapshots are treated as evidence rather than model memory.
 
 ## DeepSeek Strategy
 
@@ -201,23 +207,23 @@ Where many agents begin with an LLM-centered loop and attach structure around it
 
 ### Phase 1: Wave / Particle IR
 
-Define an intermediate representation for exploratory hypotheses, collapsed plans, executable transitions, verification requirements, and evidence.
+MVP implemented: typed exploratory hypotheses, candidate plans, operations, commitments, verification status, and evidence records.
 
 ### Phase 2: State Transition Ledger
 
-Build a local ledger that records intent, authorization, actions, outputs, file changes, and verification artifacts.
+MVP implemented: local JSON ledger records expansions, collapse decisions, commitments, executions, verification results, reopen events, final summaries, and evidence.
 
 ### Phase 3: Verified Execution Runtime
 
-Connect patches, shell commands, Git operations, LSP diagnostics, tests, typecheckers, and policy checks to the Particle State.
+MVP partially implemented: safe reads, dry-run writes, allowlisted commands, `git diff`, unified diff patch validation/application through policy, and evidence capture. LSP, tree-sitter, test-runner adapters, richer policy engines, and rollback workflows are planned.
 
 ### Phase 4: CLI Dual-State UX
 
-Design a CLI that exposes the lifecycle directly: expand, collapse, commit, execute, verify, reopen, finalize, and inspect ledger.
+MVP implemented: lifecycle commands, `wave inspect`, candidate collapse from the latest Wave State, verbose ledger views, transition listing, and staged `run` output.
 
 ### Phase 5: DeepSeek Model Adapters
 
-Add model adapters for DeepSeek-style reasoning and coding models, with prompts and protocols shaped around Wave State responsibilities.
+MVP implemented: deterministic mock mode by default and typed DeepSeek Wave expansion parsing. Live HTTP remains optional behind the `deepseek-http` feature. Prompt/protocol hardening is planned.
 
 ### Phase 6: Plugin And Workflow System
 
@@ -227,22 +233,55 @@ Support repeatable workflows, domain-specific tools, project policies, and exter
 
 Photon is a Rust-based CLI/runtime.
 
-Run the demo:
+From a fresh checkout, run the safe end-to-end demo, inspect the generated ledger, and run tests:
 
 ```bash
 cargo run -- run "example task"
 cargo run -- ledger show
-```
-
-Run tests:
-
-```bash
 cargo test
 ```
+
+The demo writes its local ledger to `.photon/ledger.json` by default. The runtime is intentionally conservative in this MVP: writes and patches do not mutate files unless `.photon/config.json` explicitly disables dry-run and allowlists the affected paths.
+
+Create or inspect local runtime policy:
+
+```bash
+cargo run -- config init
+cargo run -- config show
+```
+
+The optional `.photon/config.json` file supports `dry_run`, `allowed_commands`, and `writable_paths`. If the file is missing, Photon uses safe defaults: dry-run enabled, no allowed shell commands, and no writable paths.
+
+Validate a unified diff patch without mutating files:
+
+```bash
+cargo run -- particle apply-patch change.patch
+```
+
+Patch application uses `git apply --check` first. Real mutation requires `dry_run: false` plus writable paths in `.photon/config.json` that cover every file touched by the patch.
+
+Inspect the dual-state lifecycle in human-readable form:
+
+```bash
+cargo run -- wave inspect
+cargo run -- wave collapse
+cargo run -- ledger show --verbose
+cargo run -- ledger transitions
+```
+
+`wave inspect` shows candidate ids, titles, operations, expected evidence, and risks from the latest Wave State. `wave collapse` can select from the latest Wave State without passing a JSON file; provide a candidate id to choose a specific plan.
+
+Release-candidate docs and examples:
+
+- [docs/MVP.md](docs/MVP.md): MVP scope, architecture, safety model, limitations, and release checks.
+- [examples/basic-run.md](examples/basic-run.md): minimal end-to-end run.
+- [examples/ledger-walkthrough.md](examples/ledger-walkthrough.md): ledger inspection flow.
+- [examples/patch-workflow.md](examples/patch-workflow.md): dry-run and explicit real patch workflow.
 
 Core modules:
 
 - `src/domain.rs`: typed Wave/Particle IR, operations, evidence, verification, and ledger records.
+- `src/config.rs`: local runtime policy config with safe defaults.
 - `src/lifecycle.rs`: Expand -> Collapse -> Commit -> Execute -> Verify -> Reopen / Finalize.
 - `src/runtime.rs`: Particle runtime boundary for safe reads, dry-run writes/patches, guarded commands, git diff, and evidence recording.
 - `src/ledger.rs`: append/list/get, JSON serialization, loading, saving, and summary.
@@ -269,27 +308,31 @@ Model behavior:
 Implemented now:
 
 - Typed Wave State and Particle State objects.
-- End-to-end demo lifecycle through a ledgered runtime.
+- End-to-end demo lifecycle through a ledgered, safe runtime.
 - JSON ledger persistence.
-- Safe runtime operations for file reads, git diff capture, command preparation, and evidence recording.
-- CLI commands for `wave`, `particle`, `ledger`, and `run`.
+- Local JSON runtime policy config with safe defaults.
+- Safe runtime operations for file reads, dry-run writes, allowlisted commands, git diff capture, unified diff patch validation/application under policy, and evidence recording.
+- CLI commands for `wave`, `particle`, `ledger`, `config`, and `run`.
+- Human-readable Wave inspection, verbose ledger views, transition listing, and staged run output.
+- Deterministic mock model mode plus typed DeepSeek Wave expansion parsing.
 - Focused integration tests.
 
 Intentionally safe/simulated:
 
 - File writes are dry-run simulated by default.
-- Patch application records evidence but does not mutate files yet.
+- Patch application validates with `git apply --check`; by default it records evidence without mutating files.
 - Shell commands are denied unless allowlisted in runtime configuration.
 - The default model path is deterministic mock exploration when no `DEEPSEEK_API_KEY` is configured.
 - Live DeepSeek HTTP calls are optional and isolated behind the `deepseek-http` feature.
 
 Planned:
 
-- Real patch application with reviewable rollback points.
-- Configurable command allowlists and project policies.
-- Richer model-output parsing into executable plans.
+- Reviewable rollback points for real patch application.
+- Richer project policy configuration and per-operation authorization UX.
+- Stronger model-output protocols and repair loops.
 - LSP/tree-sitter/test-runner adapters.
-- A stronger interactive UX for selecting candidates and inspecting evidence.
+- Interactive UX for selecting candidates and inspecting evidence.
+- Production autonomous coding-agent workflows after the runtime boundary is mature.
 
 ## Contributing
 
